@@ -2,6 +2,14 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as Y from "yjs";
 import { z } from "zod/v3";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { secureAffineId } from "../util/random.js";
+
+// Palette used when minting a new select option (mirrors the cell-write path in docs.ts).
+const SELECT_COLORS = [
+  "var(--affine-tag-blue)", "var(--affine-tag-green)", "var(--affine-tag-red)",
+  "var(--affine-tag-orange)", "var(--affine-tag-purple)", "var(--affine-tag-yellow)",
+  "var(--affine-tag-teal)", "var(--affine-tag-pink)", "var(--affine-tag-gray)",
+];
 
 type Target = { workspaceId?: string; docId: string; databaseBlockId: string };
 type Result = { columnId: string } | { viewId: string };
@@ -96,9 +104,12 @@ function planOptionCleanup(block: Y.Map<unknown>, columnId: string, type: string
 
 const optionId = z.string().min(1);
 const optionChanges = z.array(z.discriminatedUnion("action", [
+  z.object({ action: z.literal("add"), name: z.string().trim().min(1) }).strict(),
   z.object({ action: z.literal("rename"), optionId, name: z.string().trim().min(1) }).strict(),
   z.object({ action: z.literal("delete"), optionId }).strict(),
 ])).min(1).max(200);
+
+type OptionChange = z.infer<typeof optionChanges>[number];
 
 function updateColumn(block: Y.Map<unknown>, args: {
   columnId: string;
@@ -138,13 +149,20 @@ function updateColumn(block: Y.Map<unknown>, args: {
     const rawOptions = field(data, "options");
     const options = array(rawOptions);
     const byId = new Map(options.map(option => [field(option, "id"), option]));
-    const changes = new Map(args.optionChanges.map(change => [change.optionId, change]));
-    if (changes.size !== args.optionChanges.length) throw new Error("optionChanges contains duplicate option IDs.");
+    // "add" no lleva optionId: se separa de rename/delete (que sí van por id)
+    const additions = args.optionChanges.filter(
+      (c): c is Extract<OptionChange, { action: "add" }> => c.action === "add"
+    );
+    const keyedChanges = args.optionChanges.filter(
+      (c): c is Exclude<OptionChange, { action: "add" }> => c.action !== "add"
+    );
+    const changes = new Map(keyedChanges.map(change => [change.optionId, change]));
+    if (changes.size !== keyedChanges.length) throw new Error("optionChanges contains duplicate option IDs.");
     for (const id of changes.keys()) {
       if (!byId.has(id)) throw new Error(`Select option '${id}' not found.`);
     }
 
-    const removed = new Set(args.optionChanges.filter(change => change.action === "delete").map(change => change.optionId));
+    const removed = new Set(keyedChanges.filter(change => change.action === "delete").map(change => change.optionId));
     const labels = new Map<unknown, number>();
     for (const option of options) {
       const id = field(option, "id");
@@ -153,13 +171,27 @@ function updateColumn(block: Y.Map<unknown>, args: {
       const label = change?.action === "rename" ? change.name : field(option, "value");
       labels.set(label, (labels.get(label) ?? 0) + 1);
     }
-    for (const change of args.optionChanges) {
+    for (const change of keyedChanges) {
       if (change.action === "rename" && labels.get(change.name)! > 1) {
         throw new Error(`Option '${change.name}' already exists.`);
       }
     }
+    // "add" idempotente: solo las etiquetas que no existan ya (ni repetidas en el mismo pedido)
+    const newLabels: string[] = [];
+    for (const add of additions) {
+      if ((labels.get(add.name) ?? 0) > 0) continue;
+      newLabels.push(add.name);
+      labels.set(add.name, 1);
+    }
+
     const cleanup = removed.size === 0 ? [] : planOptionCleanup(block, args.columnId, type, removed, args.force === true);
     if (removed.size) ensureNoViewDependency(block, removed, "option");
+
+    const makeOption = (label: string, index: number): JsonRecord => ({
+      id: secureAffineId(),
+      value: label,
+      color: SELECT_COLORS[(options.length + index) % SELECT_COLORS.length],
+    });
 
     const rename = (option: unknown, label: string, replace: (next: JsonRecord) => void) => {
       if (field(option, "value") !== label) setField(option, "value", label, replace);
@@ -170,13 +202,20 @@ function updateColumn(block: Y.Map<unknown>, args: {
         if (change?.action === "delete") rawOptions.delete(i, 1);
         if (change?.action === "rename") rename(options[i], change.name, next => replaceAt(rawOptions, i, next));
       }
+      // agregar las nuevas al final (el append no corre los índices anteriores)
+      newLabels.forEach((label, index) => {
+        const optMap = new Y.Map<unknown>();
+        for (const [key, value] of Object.entries(makeOption(label, index))) optMap.set(key, value);
+        (rawOptions as Y.Array<unknown>).push([optMap]);
+      });
     } else {
-      const next = options.flatMap(option => {
+      const kept = options.flatMap(option => {
         const change = changes.get(field(option, "id") as string);
         if (change?.action === "delete") return [];
         if (change?.action === "rename") return [{ ...record(option), value: change.name }];
         return [option];
       });
+      const next = [...kept, ...newLabels.map((label, index) => makeOption(label, index))];
       setField(data, "options", next, nextData => setField(updated, "data", nextData, replaceColumn));
     }
     for (const apply of cleanup) apply();
@@ -297,7 +336,7 @@ export function registerDatabaseMutationTools(server: McpServer, deps: {
   const target = { workspaceId: z.string().optional(), docId: deps.docId, databaseBlockId: id };
   server.registerTool("update_database_column", {
     title: "Update Database Column",
-    description: "Rename a database column or rename and remove its select options by stable ID. Removing a selected option requires force.",
+    description: "Rename a database column, or add/rename/remove its select options. Add takes a label (new option is created with a color; existing labels are skipped). Rename and delete take a stable optionId. Removing a selected option requires force.",
     inputSchema: {
       ...target,
       columnId: id,
