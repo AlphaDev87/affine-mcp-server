@@ -9474,6 +9474,16 @@ export function registerDocTools(
         throw new Error(`Column '${key}' not found. Available columns: ${availableDatabaseColumns(ctx)}`);
       }
 
+      // A null value clears the cell: drop it from the row (title becomes empty).
+      if (value === null) {
+        if (col.type === "title" || isTitleAliasKey(col.name)) {
+          titleValue = "";
+        } else {
+          rowCells.delete(col.id);
+        }
+        continue;
+      }
+
       writeDatabaseCellValue(rowCells, col, value, createOption);
       if (col.type === "title" || isTitleAliasKey(col.name)) {
         titleValue = normalizeDatabaseRichTextValue(value);
@@ -9523,7 +9533,7 @@ export function registerDocTools(
         docId: DocId.describe("Document ID containing the database"),
         databaseBlockId: z.string().min(1).describe("Block ID of the affine:database block"),
         rowBlockId: z.string().min(1).describe("Row paragraph block ID"),
-        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to new cell value. Rich-text and title values accept strings or delta arrays. For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. Use `title` for the built-in row title.'),
+        cells: z.record(z.unknown()).describe('Map of column name (or column ID) to new cell value. Rich-text and title values accept strings or delta arrays. Pass null to clear a cell (empties the title for the title column). For LinkedPage references, use insert: " " with reference.type="LinkedPage" and the target pageId; visible labels are resolved by AFFiNE. Use `title` for the built-in row title.'),
         createOption: z.boolean().optional().describe("For select and multi-select columns, create the option label if it does not exist (default true)"),
         linkedDocId: z.string().optional().describe("Link this row to an existing doc by ID. The row will open the linked doc in center peek when clicked."),
       },
@@ -9570,7 +9580,7 @@ export function registerDocTools(
         databaseBlockId: z.string().min(1),
         rows: z.array(z.object({
           rowBlockId: z.string().min(1),
-          cells: z.record(z.unknown()).describe("Column names or IDs mapped to new cell values."),
+          cells: z.record(z.unknown()).describe("Column names or IDs mapped to new cell values. Pass null to clear a cell."),
           linkedDocId: z.string().optional().describe("Link the row to an existing document by ID."),
         }).strict()).min(1).max(200),
         createOption: z.boolean().optional().describe("Create missing select or multi-select options (default true)."),
