@@ -128,6 +128,7 @@ const OUTPUT_SPECS = {
   list_docs: spec({ totalCount: "number", pageInfo: "object", edges: "unknownArray" }),
   list_docs_by_tag: spec({ workspaceId: "string", tag: "string", ignoreCase: "boolean", totalDocs: "number", docs: "unknownArray" }),
   list_histories: spec({ items: "unknownArray" }),
+  recover_doc: spec({ workspaceId: "string", guid: "string", recoveredTo: "string", result: "nullableString" }),
   list_notifications: fallible(spec({ kind: "string", items: "unknownArray", error: "string" }, true, ["kind"])),
   list_organize_nodes: spec({ workspaceId: "string", storageDocId: "string", nodes: "unknownArray" }),
   list_surface_elements: spec({ docId: "string", exists: "boolean", surfaceBlockId: "nullableString", count: "number", elements: "unknownArray" }),

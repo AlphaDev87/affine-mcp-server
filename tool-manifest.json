@@ -86,6 +86,7 @@
     "read_database_cells",
     "read_database_columns",
     "read_doc",
+    "recover_doc",
     "remove_doc_from_collection",
     "remove_tag_from_doc",
     "rename_folder",

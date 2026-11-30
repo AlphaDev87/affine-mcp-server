@@ -26,4 +26,25 @@ export function registerHistoryTools(server: McpServer, gql: GraphQLClient, defa
     },
     listHistoriesHandler as any
   );
+
+  const recoverDocHandler = async (parsed: { workspaceId?: string; guid: string; timestamp: string }) => {
+    const workspaceId = parsed.workspaceId || defaults.workspaceId;
+    if (!workspaceId) throw new Error("workspaceId required (or set AFFINE_WORKSPACE_ID)");
+    const mutation = `mutation RecoverDoc($workspaceId:String!,$guid:String!,$timestamp:DateTime!){ recoverDoc(workspaceId:$workspaceId, guid:$guid, timestamp:$timestamp) }`;
+    const data = await gql.request<{ recoverDoc: string }>(mutation, { workspaceId, guid: parsed.guid, timestamp: parsed.timestamp });
+    return text({ workspaceId, guid: parsed.guid, recoveredTo: parsed.timestamp, result: data.recoverDoc });
+  };
+  server.registerTool(
+    "recover_doc",
+    {
+      title: "Recover Document to a Previous Version",
+      description: "Restore a document to one of its past versions (timestamps come from list_histories). Reverts the WHOLE document to that version; changes made after it are replaced (the pre-recovery state is itself kept in history, so it is reversible).",
+      inputSchema: {
+        workspaceId: z.string().optional(),
+        guid: z.string().describe("The document id (guid) to recover."),
+        timestamp: z.string().describe("The history entry timestamp to recover to (from list_histories, e.g. its id/timestamp)."),
+      }
+    },
+    recoverDocHandler as any
+  );
 }

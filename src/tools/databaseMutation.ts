@@ -107,6 +107,8 @@ const optionChanges = z.array(z.discriminatedUnion("action", [
   z.object({ action: z.literal("add"), name: z.string().trim().min(1) }).strict(),
   z.object({ action: z.literal("rename"), optionId, name: z.string().trim().min(1) }).strict(),
   z.object({ action: z.literal("delete"), optionId }).strict(),
+  z.object({ action: z.literal("color"), optionId, color: z.string().trim().min(1) }).strict(),
+  z.object({ action: z.literal("reorder"), order: z.array(optionId).min(1) }).strict(),
 ])).min(1).max(200);
 
 type OptionChange = z.infer<typeof optionChanges>[number];
@@ -154,12 +156,29 @@ function updateColumn(block: Y.Map<unknown>, args: {
       (c): c is Extract<OptionChange, { action: "add" }> => c.action === "add"
     );
     const keyedChanges = args.optionChanges.filter(
-      (c): c is Exclude<OptionChange, { action: "add" }> => c.action !== "add"
+      (c): c is Extract<OptionChange, { action: "rename" | "delete" }> => c.action === "rename" || c.action === "delete"
     );
+    const colorChanges = args.optionChanges.filter(
+      (c): c is Extract<OptionChange, { action: "color" }> => c.action === "color"
+    );
+    const reorderChanges = args.optionChanges.filter(
+      (c): c is Extract<OptionChange, { action: "reorder" }> => c.action === "reorder"
+    );
+    if (reorderChanges.length > 1) throw new Error("Provide at most one reorder action per call.");
+    const reorderChange = reorderChanges[0];
     const changes = new Map(keyedChanges.map(change => [change.optionId, change]));
     if (changes.size !== keyedChanges.length) throw new Error("optionChanges contains duplicate option IDs.");
     for (const id of changes.keys()) {
       if (!byId.has(id)) throw new Error(`Select option '${id}' not found.`);
+    }
+    const colorById = new Map(colorChanges.map(change => [change.optionId, change.color]));
+    for (const id of colorById.keys()) {
+      if (!byId.has(id)) throw new Error(`Select option '${id}' not found.`);
+    }
+    if (reorderChange) {
+      for (const id of reorderChange.order) {
+        if (!byId.has(id)) throw new Error(`Select option '${id}' not found.`);
+      }
     }
 
     const removed = new Set(keyedChanges.filter(change => change.action === "delete").map(change => change.optionId));
@@ -196,7 +215,46 @@ function updateColumn(block: Y.Map<unknown>, args: {
     const rename = (option: unknown, label: string, replace: (next: JsonRecord) => void) => {
       if (field(option, "value") !== label) setField(option, "value", label, replace);
     };
-    if (rawOptions instanceof Y.Array) {
+    // Con "color" o "reorder" se reconstruye la lista entera (conservando los ids), para evitar
+    // la cirugía in-place sobre el Y.Array; el camino de solo add/rename/delete queda intacto.
+    const needsRebuild = colorById.size > 0 || !!reorderChange;
+    if (needsRebuild) {
+      if (reorderChange && (newLabels.length > 0 || removed.size > 0)) {
+        throw new Error("reorder cannot be combined with adding or deleting options in the same call.");
+      }
+      let recs: JsonRecord[] = options
+        .filter(option => !removed.has(field(option, "id") as string))
+        .map(option => {
+          const id = field(option, "id") as string;
+          const base = record(option) ?? {};
+          const change = changes.get(id);
+          const value = change?.action === "rename" ? change.name : field(option, "value");
+          const color = colorById.has(id) ? colorById.get(id) : field(option, "color");
+          return { ...base, id, value, color } as JsonRecord;
+        });
+      newLabels.forEach((label, index) => recs.push(makeOption(label, index)));
+      if (reorderChange) {
+        const pos = new Map(reorderChange.order.map((id, i) => [id, i]));
+        recs = recs
+          .map((rec, i) => ({ rec, i }))
+          .sort((a, b) => {
+            const pa = pos.has(a.rec.id as string) ? pos.get(a.rec.id as string)! : reorderChange.order.length + a.i;
+            const pb = pos.has(b.rec.id as string) ? pos.get(b.rec.id as string)! : reorderChange.order.length + b.i;
+            return pa - pb;
+          })
+          .map(entry => entry.rec);
+      }
+      if (rawOptions instanceof Y.Array) {
+        rawOptions.delete(0, rawOptions.length);
+        for (const rec of recs) {
+          const optMap = new Y.Map<unknown>();
+          for (const [key, value] of Object.entries(rec)) optMap.set(key, value);
+          (rawOptions as Y.Array<unknown>).push([optMap]);
+        }
+      } else {
+        setField(data, "options", recs, nextData => setField(updated, "data", nextData, replaceColumn));
+      }
+    } else if (rawOptions instanceof Y.Array) {
       for (let i = options.length - 1; i >= 0; i--) {
         const change = changes.get(field(options[i], "id") as string);
         if (change?.action === "delete") rawOptions.delete(i, 1);
@@ -336,7 +394,7 @@ export function registerDatabaseMutationTools(server: McpServer, deps: {
   const target = { workspaceId: z.string().optional(), docId: deps.docId, databaseBlockId: id };
   server.registerTool("update_database_column", {
     title: "Update Database Column",
-    description: "Rename a database column, or add/rename/remove its select options. Add takes a label (new option is created with a color; existing labels are skipped). Rename and delete take a stable optionId. Removing a selected option requires force.",
+    description: "Rename a database column, or add/rename/remove/recolor/reorder its select options. Add takes a label (new option is created with a color; existing labels are skipped). Rename, delete and color take a stable optionId (color takes a color string). Reorder takes an order array of optionIds (listed ids first, the rest keep their order); it cannot be combined with add or delete. Removing a selected option requires force.",
     inputSchema: {
       ...target,
       columnId: id,
